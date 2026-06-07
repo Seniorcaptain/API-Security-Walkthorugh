@@ -1,0 +1,300 @@
+# 🏦 VulnBank — Full-Stack Penetration Test Lab
+
+> **Black-Box / Gray-Box Web, API & Android Penetration Test**  
+> Simulating an unauthenticated external attacker and an authenticated low-privilege user against a deliberately vulnerable banking application.
+
+---
+
+## 🎯 Lab Overview
+
+| Field | Details |
+|---|---|
+| **Target** | VulnBank (`vulnbank.org`) |
+| **Scope** | Web Application · REST API · Android APK |
+| **Method** | Black-Box + Gray-Box Penetration Test + Static Mobile Analysis |
+| **Overall Risk** | 🔴 **CRITICAL** |
+| **Findings** | 12 Vulnerabilities (3 Critical · 4 High · 3 Medium · 2 Low) |
+| **Source** | [github.com/Commando-X/vuln-bank](https://github.com/Commando-X/vuln-bank) |
+
+---
+
+## 🛠️ Tools & Environment
+
+| Tool | Purpose |
+|---|---|
+| **Burp Suite Professional** | HTTP proxy, Intruder, Repeater — core attack platform |
+| **OWASP ZAP 2.14** | Automated active scanning, library fingerprinting |
+| **SQLMap v1.7** | Automated SQLi detection and exploitation |
+| **GoBuster** | Directory and endpoint brute-forcing |
+| **DNSDumpster** | DNS record enumeration and infrastructure mapping |
+| **jwt.io / jwt_tool** | JWT token decoding, algorithm tampering, signature stripping |
+| **MobSF 3.9** | Static and dynamic Android APK analysis |
+| **jadx-gui 1.5** | APK decompilation and Java/Kotlin source analysis |
+| **Genymotion Emulator** | Android device emulation for dynamic testing |
+| **ADB** | Device file extraction and shell access |
+| **Kali Linux** | Primary penetration testing platform |
+
+---
+
+## 🔍 Reconnaissance
+
+### DNS & Infrastructure Mapping
+- Enumerated DNS records via **DNSDumpster** — confirmed application sits behind **Cloudflare** running **HTTP/3**
+- Technology fingerprinting via **Wappalyzer** revealed client-side stack and CDN configuration
+
+### Automated Scanning
+- **OWASP ZAP** identified **DOMPurify v2.3.3** — a version with known XSS bypass vulnerabilities (CWE-79)
+- Confirmed server stack: **Werkzeug 2.0.1 / Python 3.9.25**
+
+### Directory Enumeration
+- **GoBuster** enumerated active directories — discovered unauthenticated `/api/docs/` (Swagger UI) and legacy `/api/v1/`, `/api/v2/` endpoints returning HTTP 200
+
+---
+
+## 🌐 Web Application & API Findings
+
+---
+
+### 🔴 WEB-001 — SQL Injection: Authentication Bypass
+**CVSS: 9.1 Critical | CWE-89 | ATT&CK: T1190 (Exploit Public-Facing Application)**
+
+The login form concatenates user input directly into SQL queries without parameterization. A boolean-based payload causes the query to evaluate as always-true, granting immediate access as the administrator.
+
+**Payload:**
+```
+Username: admin' OR 1==1'
+Password: admin' OR 1==1'
+```
+
+**Impact:** Unauthenticated full authentication bypass → immediate admin panel access → full customer data, financial records, and administrative controls exposed.
+
+**Remediation:** Parameterized queries / prepared statements · SQLAlchemy ORM · WAF with SQLi detection rules
+
+---
+
+### 🔴 WEB-002 — Weak Credentials: Brute Force Attack
+**CVSS: 8.8 Critical | CWE-307 | ATT&CK: T1110.001 (Password Guessing)**
+
+No account lockout, CAPTCHA, or throttling on the login endpoint. Burp Suite Intruder identified valid admin credentials within **15 attempts** against a common password wordlist.
+
+**Impact:** Unlimited automated credential attacks against any account — silent, indefinite, undetected.
+
+**Remediation:** Account lockout after 5 failed attempts · strong password policy · CAPTCHA · failed auth alerting
+
+---
+
+### 🔴 WEB-003 — Broken Password Reset (API Version Downgrade)
+**CVSS: 8.1 Critical | CWE-640 | ATT&CK: T1078 (Valid Accounts)**
+
+The current `/api/v3/forgot-password` correctly sends OTP via email. However, legacy endpoints `/api/v1/` and `/api/v2/` remain live — `/api/v1/` returns the reset PIN **directly in the HTTP response body**.
+
+**Attack Chain:**
+```
+POST /api/v3/forgot-password {"username": "admin"}
+→ Replay to /api/v1/forgot-password
+→ Response: {"pin": "123456", "status": "success"}
+→ Use PIN to reset admin password → full account takeover
+```
+
+**Impact:** Complete account takeover for any user, including administrator, requiring only a valid username (trivially enumerable via registration error messages).
+
+**Remediation:** Decommission `/api/v1/` and `/api/v2/` immediately · OTPs transmitted exclusively via out-of-band channels · rate limiting and expiry on reset endpoints
+
+---
+
+### 🟠 WEB-004 — JWT Token Manipulation (Algorithm Downgrade to `none`)
+**CVSS: 8.0 High | CWE-345 | ATT&CK: T1550.001 (Application Access Token)**
+
+JWT tokens are accepted with the algorithm set to `"none"` and the signature stripped entirely. The server performs no algorithm validation or signature verification.
+
+**Attack Steps:**
+```
+1. Intercept JWT via Burp Suite
+2. Decode header: {"alg": "HS256", "typ": "JWT"}
+3. Modify with jwt_tool: {"alg": "none", "typ": "JWT"}
+4. Set payload: {"user_id": 1, "is_admin": true}
+5. Strip signature → submit unsigned token
+6. Server returns HTTP 200 OK with admin-level data
+```
+
+**Impact:** Forge arbitrary JWTs without the signing secret → privilege escalation to administrator → impersonate any customer account across all authenticated endpoints.
+
+**Remediation:** Enforce RS256/ES256 · reject `alg: none` server-side · re-validate roles from database per request · 15-minute token expiry with refresh rotation
+
+---
+
+### 🟠 WEB-005 — No API Rate Limiting
+**CVSS: 7.5 High | CWE-307 | ATT&CK: T1110 (Brute Force)**
+
+No rate limiting, throttling, lockout, or HTTP 429 responses on the login endpoint. Directly enabled the successful brute-force documented in WEB-002.
+
+**Remediation:** Max 5 attempts per IP/account before lockout · exponential backoff · CAPTCHA after 3 failures · real-time alerting
+
+---
+
+### 🟠 WEB-006 — Stored Cross-Site Scripting (XSS)
+**CVSS: 6.5 High | CWE-79 | ATT&CK: T1059.007 (JavaScript)**
+
+The transfer description field stores and renders user input without sanitization. JavaScript payloads injected here execute in the browser of any user viewing the transaction record — including administrators.
+
+**Exploitation Scenarios:** Session token theft · keylogging · phishing redirects · targeted admin compromise
+
+**Remediation:** Output encoding on all user-controlled HTML · Jinja2 auto-escaping · strict CSP blocking inline scripts · HttpOnly + Secure cookie flags
+
+---
+
+### 🟡 WEB-007 — Debug Information Exposure
+**CVSS: 6.5 Medium | CWE-209 | ATT&CK: T1082 (System Information Discovery)**
+
+`/api/register` error responses leak server version strings (`Werkzeug/2.0.1 Python/3.9.25`), framework details, internal stack traces, class names, and file paths to unauthenticated users.
+
+**Remediation:** `DEBUG=False` on all production deployments · generic error messages to clients · verbose logging server-side only
+
+---
+
+### 🟡 WEB-008 — Exposed API Documentation (Unauthenticated Swagger UI)
+**CVSS: 5.3 Medium | CWE-200 | ATT&CK: T1592 (Gather Victim Host Information)**
+
+Full Swagger/OpenAPI docs accessible at `/api/docs/` with no authentication. Exposed all endpoint paths, parameters, schemas, `is_admin`/`user_id` field names, and legacy endpoint paths — directly enabling WEB-003.
+
+**Remediation:** Restrict `/api/docs/` behind auth · disable in production · IP allowlist / VPN-gated access
+
+---
+
+## 📱 Mobile Application Findings (Android APK)
+
+---
+
+### 🟠 MOB-001 — Hardcoded Admin Credentials in AndroidManifest.xml
+**CVSS: 7.2 High | CWE-798 | ATT&CK: T1552.001 (Credentials in Files)**
+
+Administrator credentials hardcoded in plaintext in `AndroidManifest.xml`. Extractable by anyone with the APK using `jadx-gui` — no specialist skill required.
+
+```xml
+<!-- Extracted from AndroidManifest.xml via jadx -->
+<meta-data android:name="admin_username" android:value="admin"/>
+<meta-data android:name="admin_password" android:value="ADMIN123"/>
+```
+
+**Impact:** Immediate privileged access for any APK downloader — bypasses all auth controls, lockout, and monitoring.
+
+**Remediation:** Remove all credentials from codebase · HashiCorp Vault / AWS Secrets Manager · rotate all exposed credentials · truffleHog / git-secrets in CI/CD pipeline
+
+---
+
+### 🟠 MOB-002 — Debug Endpoint Exposed in Manifest (`/debug/users`)
+**CVSS: 6.8 High | CWE-489 | ATT&CK: T1083 (File and Directory Discovery)**
+
+`/debug/users` declared as an accessible activity in `AndroidManifest.xml` and confirmed live during dynamic testing. Returns sensitive user data without authentication.
+
+**Remediation:** Strip all debug endpoints from production builds · build flavors / environment flags · manifest review in pre-release security checklist
+
+---
+
+### 🟡 MOB-003 — Insecure Data Storage (SharedPreferences)
+**CVSS: 4.6 Medium | CWE-312 | ATT&CK: T1005 (Data from Local System)**
+
+Authentication tokens and privilege flags stored as plaintext XML in Android SharedPreferences (`/data/data/com.vulnbank/shared_prefs/`). Extractable via ADB.
+
+**Remediation:** `EncryptedSharedPreferences` (Jetpack Security) · Android Keystore for key management · principle of least privilege on stored data
+
+---
+
+### 🔵 MOB-004 — Cleartext HTTP Traffic
+**CVSS: 3.7 Low | CWE-319 | ATT&CK: T1040 (Network Sniffing)**
+
+`usescleartexttraffic=true` in network security config. Credentials and session tokens transmitted in plaintext — interceptable without SSL bypass.
+
+**Remediation:** `usescleartexttraffic=false` · enforce HTTPS · OkHttp `CertificatePinner` for SSL pinning
+
+---
+
+### 🔵 MOB-005 — Weak Application Signing (Debug Certificate)
+**CVSS: 3.5 Low | CWE-347 | ATT&CK: T1553.002 (Code Signing)**
+
+APK signed with a debug certificate (publicly known key shared across all Android dev installations). Allows repackaging and re-signing of a tampered APK without root access.
+
+**Remediation:** Dedicated production release certificate · keystore in secrets management with audit logging · APK signature verification in release pipeline
+
+---
+
+### 🔵 MOB-006 — Insecure Cryptographic Algorithm (SHA-1)
+**CVSS: 3.1 Low | CWE-916 | ATT&CK: T1110.002 (Password Cracking)**
+
+SHA-1 in use for authentication-related cryptographic operations. Deprecated by NIST; vulnerable to collision attacks and feasible to reverse via rainbow tables or GPU-accelerated cracking — especially given extracted hashes are achievable via WEB-001.
+
+**Remediation:** Replace with bcrypt / Argon2id / scrypt with appropriate cost factors and unique per-password salts
+
+---
+
+## 🔗 Attack Chain Demonstration
+
+The following chain demonstrates how individual findings compound into a complete compromise requiring zero prior access:
+
+```
+[Recon]
+GoBuster → discovers /api/docs/ (WEB-008)
+Swagger UI → exposes /api/v1/forgot-password and is_admin field
+
+[Initial Access — Path A: SQL Injection]
+POST /login with admin' OR 1==1' → instant admin access (WEB-001)
+
+[Initial Access — Path B: Account Takeover]
+POST /api/v1/forgot-password → OTP in response → reset admin password (WEB-003)
+
+[Privilege Escalation]
+Intercept JWT → alg:none + is_admin:true → forge unsigned token (WEB-004)
+
+[Persistence / Lateral Movement]
+Inject XSS payload into /transfer description → steal session tokens
+of any user who views transaction history (WEB-006)
+
+[Mobile Parallel Path]
+Decompile APK → extract hardcoded admin creds from AndroidManifest.xml (MOB-001)
+→ Direct admin login, bypassing all web-layer controls
+```
+
+---
+
+## 📋 Remediation Roadmap
+
+| Priority | ID | Finding | Timeline |
+|---|---|---|---|
+| 🔴 P0 | WEB-001 | SQL Injection | 24–48 hrs |
+| 🔴 P0 | WEB-002 | Brute Force / Weak Creds | 24–48 hrs |
+| 🔴 P0 | WEB-003 | Broken Password Reset | 48–72 hrs |
+| 🔴 P0 | MOB-001 | Hardcoded Credentials | 24–48 hrs |
+| 🟠 P1 | WEB-004 | JWT Manipulation | 14 days |
+| 🟠 P1 | WEB-005 | No Rate Limiting | 14 days |
+| 🟠 P1 | MOB-002 | Debug Endpoint in Manifest | 14 days |
+| 🟡 P2 | WEB-006 | Stored XSS | 30 days |
+| 🟡 P2 | WEB-007 | Debug Info Exposure | 30 days |
+| 🟡 P2 | WEB-008 | Exposed API Docs | 30 days |
+| 🟡 P2 | MOB-003 | Insecure SharedPreferences | 30 days |
+| 🟡 P2 | MOB-004 | Cleartext HTTP | 30 days |
+| 🔵 P3 | MOB-005 | Debug APK Signing | 60 days |
+| 🔵 P3 | MOB-006 | SHA-1 Cryptography | 60 days |
+
+---
+
+## 📚 Standards & Framework Mapping
+
+| Standard | Reference |
+|---|---|
+| OWASP Top 10 2021 | A01 Broken Access Control · A03 Injection · A07 Auth Failures |
+| OWASP API Security Top 10 2023 | API2 Broken Auth · API3 Object Property Exposure · API8 Security Misconfiguration |
+| OWASP Mobile Top 10 2023 | M1 Improper Credential Usage · M2 Inadequate Supply Chain Security · M9 Insecure Data Storage |
+| MITRE ATT&CK | T1190 · T1110 · T1078 · T1550 · T1552 · T1059 · T1040 |
+| NIST SP 800-115 | Technical Guide to Information Security Testing |
+| CWE | CWE-89 · CWE-79 · CWE-345 · CWE-312 · CWE-319 · CWE-798 · CWE-916 |
+
+---
+
+## 📄 Full Report
+
+The complete technical report including all proof-of-concept screenshots, Burp Suite captures, and remediation detail is available as a confidential PDF in this repository.
+
+---
+
+*Assessment conducted February 2026 | Squad 2 — Security Assessment Team*  
+*Methodology: OWASP Testing Guide v4.2 · OWASP MSTG*
